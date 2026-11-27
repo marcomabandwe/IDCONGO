@@ -1,67 +1,52 @@
 <?php
-// En-têtes CORS pour autoriser le Web (React Native Web)
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization, bypass-tunnel-reminder");
+declare(strict_types=1);
 
-if ($_SERVER['REQUEST_METHOD'] == 'OPTIONS') {
-    http_response_code(200);
-    exit();
+require_once __DIR__ . '/reset_common.php';
+
+$input = resetInput();
+$identifiant = resetIdentifiant($input);
+$code = is_string($input['code'] ?? null) ? trim($input['code']) : '';
+$password = is_string($input['nouveau_mdp'] ?? null) ? $input['nouveau_mdp'] : '';
+$invalidCode = 'Code incorrect, expiré ou déjà utilisé. Demandez un nouveau code si nécessaire.';
+
+if (!preg_match('/^[0-9]{6}$/D', $code)) {
+    resetReply('error', 'Saisissez le code à six chiffres.', 400);
+}
+if (strlen($password) < 8 || strlen($password) > 72 || trim($password) === '' || strpos($password, "\0") !== false) {
+    resetReply('error', 'Le mot de passe doit contenir au moins 8 caractères et au maximum 72 octets.', 400);
 }
 
-error_reporting(0);
-ini_set('display_errors', 0);
-header('Content-Type: application/json; charset=utf-8');
+try {
+    require __DIR__ . '/config.php';
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->beginTransaction();
+    $user = resetFindAccount($pdo, $identifiant);
+    $accountId = $user ? (string) $user['id'] : '';
+    $stored = $user ? resetReadCode($pdo, $accountId) : null;
 
-require_once 'config.php';
+    if (!$stored || !(int) $stored['delivery_confirmed'] ||
+        (int) $stored['expires_at'] <= time() || (int) $stored['attempts'] >= 5) {
+        $pdo->commit();
+        resetReply('error', $invalidCode, 400);
+    }
 
-$data = json_decode(file_get_contents('php://input'), true);
-$identifiant = $data['identifiant'] ?? '';
-$code = $data['code'] ?? '';
-$nouveau_mdp = $data['nouveau_mdp'] ?? '';
+    if (!hash_equals($stored['code_hash'], resetCodeHash($accountId, $user['email'], $code))) {
+        $query = $pdo->prepare('UPDATE password_reset_codes SET attempts = attempts + 1 WHERE account_id = :id');
+        $query->execute(['id' => $accountId]);
+        $pdo->commit();
+        resetReply('error', $invalidCode, 400);
+    }
 
-if (empty($identifiant) || empty($code) || empty($nouveau_mdp)) {
-    echo json_encode(['status' => 'error', 'message' => 'Données incomplètes. Veuillez remplir tous les champs.']);
-    exit();
+    $hash = password_hash($password, PASSWORD_BCRYPT);
+    $query = $pdo->prepare('UPDATE proprietaires SET mot_de_passe = :hash WHERE id = :id');
+    $query->execute(['hash' => $hash, 'id' => $accountId]);
+    resetDeleteCode($pdo, $accountId);
+    $pdo->commit();
+    resetReply('success', 'Mot de passe réinitialisé avec succès.');
+} catch (Throwable $error) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('IDCONGO reset verification: ' . get_class($error) . ' code=' . $error->getCode());
+    resetReply('error', 'La réinitialisation est temporairement indisponible.', 503);
 }
-
-// 1. Retrouver l'e-mail de l'utilisateur via son username ou email
-$stmtUser = $pdo->prepare('SELECT email FROM proprietaires WHERE username = :id1 OR email = :id2 LIMIT 1');
-$stmtUser->execute(['id1' => $identifiant, 'id2' => $identifiant]);
-$user = $stmtUser->fetch();
-
-if (!$user || empty($user['email'])) {
-    echo json_encode(['status' => 'error', 'message' => 'Utilisateur introuvable.']);
-    exit();
-}
-
-$email = $user['email'];
-
-// 2. Vérifier si le code OTP correspond dans la table `codes_reset`
-$stmtCode = $pdo->prepare('SELECT * FROM codes_reset WHERE email = :email AND code = :code LIMIT 1');
-$stmtCode->execute(['email' => $email, 'code' => $code]);
-$validCode = $stmtCode->fetch();
-
-if (!$validCode) {
-    echo json_encode(['status' => 'error', 'message' => 'Code de confirmation incorrect.']);
-    exit();
-}
-
-// 3. Mettre à jour le mot de passe de l'utilisateur
-$hash = password_hash($nouveau_mdp, PASSWORD_BCRYPT);
-$stmtUpdate = $pdo->prepare('UPDATE proprietaires SET mot_de_passe = :mdp WHERE email = :email');
-$success = $stmtUpdate->execute([
-    'mdp' => $hash,
-    'email' => $email
-]);
-
-if ($success) {
-    // 4. Supprimer le code utilisé pour qu'il ne serve plus
-    $stmtDel = $pdo->prepare('DELETE FROM codes_reset WHERE email = :email');
-    $stmtDel->execute(['email' => $email]);
-
-    echo json_encode(['status' => 'success', 'message' => 'Mot de passe réinitialisé avec succès.']);
-} else {
-    echo json_encode(['status' => 'error', 'message' => 'Impossible de mettre à jour le mot de passe.']);
-}
-?>
