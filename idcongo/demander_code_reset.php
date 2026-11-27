@@ -1,109 +1,87 @@
 <?php
-// En-têtes CORS pour autoriser l'application mobile et le Web
-header("Access-Control-Allow-Origin: *");
-header("Access-Control-Allow-Methods: GET, POST, OPTIONS");
-header("Access-Control-Allow-Headers: Content-Type, Authorization, bypass-tunnel-reminder");
+declare(strict_types=1);
 
-if ($_SERVER['REQUEST_METHOD'] == 'OPTIONS') {
-    http_response_code(200);
-    exit();
-}
+require_once __DIR__ . '/reset_common.php';
 
-error_reporting(0);
-ini_set('display_errors', 0);
-header('Content-Type: application/json; charset=utf-8');
-
-require_once 'config.php';
-
-$data = json_decode(file_get_contents('php://input'), true);
-$identifiant = $data['identifiant'] ?? '';
-
-if (empty($identifiant)) {
-    echo json_encode(['status' => 'error', 'message' => 'Veuillez saisir votre identifiant ou email.']);
-    exit();
-}
-
-// 1. Rechercher l'utilisateur dans la base de données
-$stmt = $pdo->prepare('SELECT id, email, username FROM proprietaires WHERE username = :id1 OR email = :id2 LIMIT 1');
-$stmt->execute(['id1' => $identifiant, 'id2' => $identifiant]);
-$user = $stmt->fetch();
-
-if (!$user || empty($user['email'])) {
-    echo json_encode(['status' => 'error', 'message' => 'Aucun compte associé à cet identifiant ou adresse e-mail manquante.']);
-    exit();
-}
-
-$emailDestinataire = $user['email'];
-$codeConfirmation = sprintf("%06d", mt_rand(100000, 999999));
+$identifiant = resetIdentifiant(resetInput());
+$accepted = 'Si un compte correspond à cet identifiant, un code sera envoyé à son adresse e-mail.';
 
 try {
-    // 2. Stocker le code dans la table codes_reset
-    $stmtDel = $pdo->prepare('DELETE FROM codes_reset WHERE email = :email');
-    $stmtDel->execute(['email' => $emailDestinataire]);
-
-    $stmtIns = $pdo->prepare('INSERT INTO codes_reset (email, code) VALUES (:email, :code)');
-    $stmtIns->execute(['email' => $emailDestinataire, 'code' => $codeConfirmation]);
-
-    // 3. Récupération sécurisée de la clé API Brevo (depuis Render ou secrets.php)
-    $brevoApiKey = getenv('BREVO_API_KEY');
-    if (!$brevoApiKey && file_exists('secrets.php')) {
-        $secrets = require 'secrets.php';
-        $brevoApiKey = $secrets['brevo_api_key'] ?? '';
+    require __DIR__ . '/config.php';
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $apiKey = (string) getenv('BREVO_API_KEY');
+    if ($apiKey === '' && is_file(__DIR__ . '/secrets.php')) {
+        $secrets = require __DIR__ . '/secrets.php';
+        $apiKey = (string) ($secrets['brevo_api_key'] ?? '');
+    }
+    $sender = trim((string) getenv('BREVO_SENDER_EMAIL'));
+    if ($apiKey === '' || !filter_var($sender, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('BREVO_API_KEY ou BREVO_SENDER_EMAIL manquant.');
     }
 
-    if (empty($brevoApiKey)) {
-        echo json_encode(['status' => 'error', 'message' => 'Clé API Brevo non configurée sur le serveur.']);
-        exit();
+    $pdo->beginTransaction();
+    $user = resetFindAccount($pdo, $identifiant);
+    if ($user === null) {
+        $pdo->commit();
+        resetReply('success', $accepted);
     }
 
-    $expediteurEmail = 'mabandwemarco@gmail.com';
-    $expediteurNom = 'IDCONGO Support';
-    $sujet = "Code de réinitialisation - IDCONGO";
-    $contenuHtml = "
-        <h3>Bonjour {$user['username']},</h3>
-        <p>Voici votre code de confirmation pour réinitialiser votre mot de passe IDCONGO :</p>
-        <h2 style='color: #CE1126; letter-spacing: 3px;'>{$codeConfirmation}</h2>
-        <p>Si vous n'avez pas demandé ce changement, vous pouvez ignorer cet e-mail.</p>
-    ";
+    $accountId = (string) $user['id'];
+    $current = resetReadCode($pdo, $accountId);
+    $now = time();
+    if ($current && (int) $current['resend_at'] > $now) {
+        $pdo->commit();
+        resetReply('success', $accepted);
+    }
 
-    $payload = [
-        'sender' => ['name' => $expediteurNom, 'email' => $expediteurEmail],
-        'to' => [['email' => $emailDestinataire, 'name' => $user['username']]],
-        'subject' => $sujet,
-        'htmlContent' => $contenuHtml
-    ];
+    $code = (string) random_int(100000, 999999);
+    $hash = resetCodeHash($accountId, $user['email'], $code);
+    resetDeleteCode($pdo, $accountId);
+    $query = $pdo->prepare(
+        'INSERT INTO password_reset_codes
+         (account_id, code_hash, expires_at, resend_at, attempts, delivery_confirmed)
+         VALUES (:id, :hash, :expires, :resend, 0, 0)'
+    );
+    $query->execute(['id' => $accountId, 'hash' => $hash, 'expires' => $now + 600, 'resend' => $now + 60]);
+    $pdo->commit();
 
-    // Envoi via l'API HTTP v3 de Brevo
-    $ch = curl_init('https://api.brevo.com/v3/smtp/email');
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-    curl_setopt($ch, CURLOPT_POST, true);
-    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($payload));
-    curl_setopt($ch, CURLOPT_HTTPHEADER, [
-        'accept: application/json',
-        'api-key: ' . $brevoApiKey,
-        'content-type: application/json'
+    $payload = json_encode([
+        'sender' => ['name' => 'IDCONGO Support', 'email' => $sender],
+        'to' => [['email' => $user['email']]],
+        'subject' => 'Code de réinitialisation - IDCONGO',
+        'textContent' => "Votre code IDCONGO est $code. Il expire dans 10 minutes. "
+            . "Ignorez cet e-mail si vous n’avez pas demandé de réinitialisation.",
+    ], JSON_THROW_ON_ERROR);
+
+    $curl = curl_init('https://api.brevo.com/v3/smtp/email');
+    curl_setopt_array($curl, [
+        CURLOPT_POST => true,
+        CURLOPT_POSTFIELDS => $payload,
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CONNECTTIMEOUT => 5,
+        CURLOPT_TIMEOUT => 12,
+        CURLOPT_HTTPHEADER => ['accept: application/json', 'content-type: application/json', 'api-key: ' . $apiKey],
     ]);
+    $response = curl_exec($curl);
+    $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+    $curlError = curl_errno($curl);
+    curl_close($curl);
 
-    $response = curl_exec($ch);
-    $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
-
-    if ($httpCode >= 200 && $httpCode < 300) {
-        echo json_encode([
-            'status' => 'success',
-            'message' => 'Un code de confirmation a été envoyé à votre adresse e-mail.'
-        ]);
+    if ($response !== false && $httpCode >= 200 && $httpCode < 300) {
+        $query = $pdo->prepare(
+            'UPDATE password_reset_codes SET delivery_confirmed = 1 WHERE account_id = :id AND code_hash = :hash'
+        );
+        $query->execute(['id' => $accountId, 'hash' => $hash]);
     } else {
-        echo json_encode([
-            'status' => 'error',
-            'message' => "Erreur d'envoi Brevo (Code HTTP $httpCode)."
-        ]);
+        $brevoError = json_decode(is_string($response) ? $response : '', true);
+        $providerCode = preg_replace('/[^a-zA-Z0-9_.-]/', '', (string) ($brevoError['code'] ?? 'unknown'));
+        error_log("IDCONGO Brevo reset: HTTP=$httpCode curl=$curlError provider=$providerCode");
     }
-
-} catch (Exception $e) {
-    echo json_encode([
-        'status' => 'error',
-        'message' => "Erreur technique : " . $e->getMessage()
-    ]);
+    resetReply('success', $accepted);
+} catch (Throwable $error) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+    error_log('IDCONGO reset request: ' . get_class($error) . ' code=' . $error->getCode());
+    resetReply('error', 'La réinitialisation est temporairement indisponible.', 503);
 }
-?>
