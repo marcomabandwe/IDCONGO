@@ -9,11 +9,11 @@ header('Access-Control-Allow-Headers: Content-Type, bypass-tunnel-reminder');
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
-function repondreRecherche(int $codeHttp, array $contenu): void
+function repondreRecherche(int $statut, array $donnees): void
 {
-    http_response_code($codeHttp);
+    http_response_code($statut);
     echo json_encode(
-        $contenu,
+        $donnees,
         JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
     );
     exit;
@@ -41,8 +41,9 @@ $donnees = is_string($corps) && strlen($corps) <= 4096
 
 $type = $donnees['type'] ?? null;
 $valeurBrute = $donnees['valeur'] ?? null;
-$valeur = is_string($valeurBrute) ? trim($valeurBrute) : '';
-$valeur = preg_replace('/\s+/u', ' ', $valeur) ?? '';
+$valeur = is_string($valeurBrute)
+    ? (preg_replace('/\s+/u', ' ', trim($valeurBrute)) ?? '')
+    : '';
 
 if (
     !in_array($type, ['identifiant', 'recherche'], true)
@@ -57,99 +58,95 @@ if (
 
 try {
     require __DIR__ . '/config.php';
+
     $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
-    $selection = "
-        SELECT
-            p.nom,
-            p.postnom,
-            p.prenom,
-            p.photo_url,
-            p.adresse,
-            p.telephone,
-            membre.nom_complet AS nom_membre_famille
-        FROM fiches_publiques fp
-        INNER JOIN proprietaires p
-            ON p.id = fp.id_proprietaire
-        LEFT JOIN proches_identite membre
-            ON membre.id = fp.id_membre_famille
-            AND membre.id_proprietaire = p.id
-    ";
+    $selection = '
+        SELECT id, username, nom, postnom, prenom, photo_url, adresse, telephone
+        FROM proprietaires
+    ';
 
-    // Le QR contient généralement le username. On le teste en premier.
+    // Le scanner et la recherche manuelle acceptent le nom d’utilisateur.
     $requete = $pdo->prepare(
-        $selection . ' WHERE LOWER(p.username) = LOWER(:username) LIMIT 2'
+        $selection . ' WHERE LOWER(username) = LOWER(:username) LIMIT 2'
     );
     $requete->execute(['username' => $valeur]);
     $resultats = $requete->fetchAll(PDO::FETCH_ASSOC);
 
-    // Certaines cartes contiennent l’ID numérique à la place du username.
-    if (!$resultats && $type === 'identifiant' && ctype_digit($valeur)) {
+    // Certaines cartes contiennent l’ID numérique du titulaire.
+    if (!$resultats && $type === 'identifiant') {
         $id = filter_var($valeur, FILTER_VALIDATE_INT, [
             'options' => ['min_range' => 1],
         ]);
 
         if ($id !== false) {
-            $requete = $pdo->prepare(
-                $selection . ' WHERE p.id = :id LIMIT 1'
-            );
+            $requete = $pdo->prepare($selection . ' WHERE id = :id LIMIT 1');
             $requete->bindValue(':id', $id, PDO::PARAM_INT);
             $requete->execute();
             $resultats = $requete->fetchAll(PDO::FETCH_ASSOC);
         }
     }
 
-    // La recherche manuelle accepte les deux ordres usuels du nom complet.
     if (!$resultats && $type === 'recherche') {
-        $nom = "NULLIF(TRIM(p.nom), '')";
-        $postnom = "NULLIF(TRIM(p.postnom), '')";
-        $prenom = "NULLIF(TRIM(p.prenom), '')";
+        $nom = "NULLIF(TRIM(nom), '')";
+        $postnom = "NULLIF(TRIM(postnom), '')";
+        $prenom = "NULLIF(TRIM(prenom), '')";
 
         $requete = $pdo->prepare(
             $selection . "
-            WHERE LOWER(CONCAT_WS(' ', $nom, $postnom, $prenom)) = LOWER(:nom_en_premier)
-               OR LOWER(CONCAT_WS(' ', $prenom, $nom, $postnom)) = LOWER(:prenom_en_premier)
+            WHERE LOWER(CONCAT_WS(' ', $nom, $postnom, $prenom)) = LOWER(:ordre_nom)
+               OR LOWER(CONCAT_WS(' ', $prenom, $nom, $postnom)) = LOWER(:ordre_prenom)
             LIMIT 2"
         );
         $requete->execute([
-            'nom_en_premier' => $valeur,
-            'prenom_en_premier' => $valeur,
+            'ordre_nom' => $valeur,
+            'ordre_prenom' => $valeur,
         ]);
         $resultats = $requete->fetchAll(PDO::FETCH_ASSOC);
     }
 
-    // En cas d’homonymie, l’utilisateur peut chercher par username ou scanner la carte.
+    // Si plusieurs titulaires ont le même nom, utiliser leur identifiant.
     if (count($resultats) !== 1) {
         repondreRecherche(404, ['status' => 'not_found']);
     }
 
     $personne = $resultats[0];
-    $partiesNom = array_map(
-        static function ($partie): string {
-            return trim((string) $partie);
+
+    $requeteProche = $pdo->prepare(
+        "SELECT nom_complet
+         FROM proches_identite
+         WHERE id_proprietaire = :id_proprietaire
+           AND NULLIF(TRIM(nom_complet), '') IS NOT NULL
+         ORDER BY id ASC
+         LIMIT 1"
+    );
+    $requeteProche->execute(['id_proprietaire' => $personne['id']]);
+    $nomProche = $requeteProche->fetchColumn();
+
+    $parties = array_map(
+        static function ($valeur): string {
+            return trim((string) $valeur);
         },
         [$personne['prenom'], $personne['nom'], $personne['postnom']]
     );
 
     $nomComplet = implode(' ', array_filter(
-        $partiesNom,
+        $parties,
         static function (string $partie): bool {
             return $partie !== '';
         }
     ));
 
-    $nomMembre = trim((string) ($personne['nom_membre_famille'] ?? ''));
-
     repondreRecherche(200, [
         'status' => 'success',
         'personne' => [
-            'nom_complet' => $nomComplet,
+            'nom_complet' => $nomComplet !== '' ? $nomComplet : $personne['username'],
             'photo_url' => $personne['photo_url'],
             'adresse' => $personne['adresse'],
             'telephone' => $personne['telephone'],
-            'membre_famille' => $nomMembre === ''
+            'membre_famille' => $nomProche === false
                 ? null
-                : ['nom_complet' => $nomMembre],
+                : ['nom_complet' => trim((string) $nomProche)],
         ],
     ]);
 } catch (Throwable $erreur) {
