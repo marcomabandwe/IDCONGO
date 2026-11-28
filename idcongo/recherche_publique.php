@@ -60,19 +60,15 @@ function conditionsNom(string $expression, array $motifs): string
     return implode(' AND ', array_fill(0, count($motifs), $condition));
 }
 
-function ficheTitulaire(
-    PDO $pdo,
-    array $personne,
-    array $motifs = []
-): array {
+function ficheTitulaire(PDO $pdo, array $personne, array $motifs = []): array
+{
     $sql = "
-        SELECT nom_complet
+        SELECT nom_complet, contact, contact_2, adresse
         FROM proches_identite
         WHERE id_proprietaire = ?
           AND NULLIF(TRIM(nom_complet), '') IS NOT NULL
     ";
 
-    // Si un proche correspond à la recherche, l’afficher en priorité.
     if ($motifs) {
         $sql .= ' ORDER BY CASE WHEN '
             . conditionsNom('nom_complet', $motifs)
@@ -83,16 +79,19 @@ function ficheTitulaire(
 
     $requete = $pdo->prepare($sql);
     $requete->execute(array_merge([$personne['id']], $motifs));
-    $proche = $requete->fetchColumn();
+    $proche = $requete->fetch(PDO::FETCH_ASSOC);
 
     return [
         'nom_complet' => nomComplet($personne),
         'photo_url' => $personne['photo_url'],
         'adresse' => $personne['adresse'],
         'telephone' => $personne['telephone'],
-        'membre_famille' => $proche === false
-            ? null
-            : ['nom_complet' => trim((string) $proche)],
+        'membre_famille' => $proche === false ? null : [
+            'nom_complet' => trim((string) $proche['nom_complet']),
+            'contact' => trim((string) $proche['contact']),
+            'contact_2' => trim((string) $proche['contact_2']),
+            'adresse' => trim((string) $proche['adresse']),
+        ],
     ];
 }
 
@@ -105,7 +104,10 @@ if ($methode === 'OPTIONS') {
 
 if ($methode !== 'POST') {
     header('Allow: POST, OPTIONS');
-    repondre(405, ['status' => 'error', 'message' => 'Méthode non autorisée.']);
+    repondre(405, [
+        'status' => 'error',
+        'message' => 'Méthode non autorisée.',
+    ]);
 }
 
 $corps = file_get_contents('php://input', false, null, 0, 4097);
@@ -171,8 +173,10 @@ try {
     }
 
     if (!$resultats && $type === 'recherche' && $motifs) {
-        $nomTitulaire = "CONCAT_WS(' ', p.nom, p.postnom, p.prenom)";
-        $conditionTitulaire = conditionsNom($nomTitulaire, $motifs);
+        $conditionTitulaire = conditionsNom(
+            "CONCAT_WS(' ', p.nom, p.postnom, p.prenom)",
+            $motifs
+        );
         $conditionProche = conditionsNom('pr.nom_complet', $motifs);
 
         $requete = $pdo->prepare(
@@ -204,7 +208,6 @@ try {
     }
 
     $liste = [];
-
     foreach (array_slice($resultats, 0, 20) as $personne) {
         $liste[] = [
             'id' => (string) $personne['id'],
