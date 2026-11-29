@@ -1,118 +1,222 @@
 <?php
+declare(strict_types=1);
+
 header('Access-Control-Allow-Origin: *');
 header('Content-Type: application/json; charset=UTF-8');
-header('Access-Control-Allow-Methods: POST');
+header('Access-Control-Allow-Methods: POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, bypass-tunnel-reminder');
+header('Cache-Control: no-store');
 
-require_once 'config.php';
+ini_set('display_errors', '0');
 
-$json = file_get_contents("php://input");
-$data = json_decode($json, true);
-
-if (!$data || !isset($data['username'])) {
-    echo json_encode([
-        'status' => 'error',
-        'message' => 'Identifiant manquant.'
-    ]);
-    exit();
+function repondreModification(int $codeHttp, array $donnees): void
+{
+    http_response_code($codeHttp);
+    echo json_encode(
+        $donnees,
+        JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
+    );
+    exit;
 }
 
-$username = $data['username'];
+$methode = $_SERVER['REQUEST_METHOD'] ?? '';
 
-// Récupération de l'ensemble des champs
-$nom = $data['nom'] ?? '';
-$postnom = $data['postnom'] ?? '';
-$prenom = $data['prenom'] ?? '';
-$sexe = $data['sexe'] ?? 'M';
-$date_naissance = $data['date_naissance'] ?? '';
-$lieu_naissance = $data['lieu_naissance'] ?? '';
-$origine = $data['origine'] ?? '';
-$ville_province = $data['ville_province'] ?? '';
-$district = $data['district'] ?? '';
-$commune = $data['commune'] ?? '';
-$adresse = $data['adresse'] ?? '';
-$nom_pere = $data['nom_pere'] ?? '';
-$nom_mere = $data['nom_mere'] ?? '';
-$nn = $data['nn'] ?? '';
-$matricule = $data['matricule'] ?? '';
-$telephone = $data['telephone'] ?? '';
-$telephone_2 = $data['telephone_2'] ?? '';
-$photo_base64 = $data['photo_base64'] ?? null;
+if ($methode === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
 
-try {
-    // Traitement de la photo
-    $photo_url_query = "";
-    $params = [
-        ':nom' => $nom,
-        ':postnom' => $postnom,
-        ':prenom' => $prenom,
-        ':sexe' => $sexe,
-        ':date_naissance' => $date_naissance,
-        ':lieu_naissance' => $lieu_naissance,
-        ':origine' => $origine,
-        ':ville_province' => $ville_province,
-        ':district' => $district,
-        ':commune' => $commune,
-        ':adresse' => $adresse,
-        ':nom_pere' => $nom_pere,
-        ':nom_mere' => $nom_mere,
-        ':nn' => $nn,
-        ':matricule' => $matricule,
-        ':telephone' => $telephone,
-        ':telephone_2' => $telephone_2,
-        ':username' => $username
-    ];
+if ($methode !== 'POST') {
+    header('Allow: POST, OPTIONS');
+    repondreModification(405, [
+        'status' => 'error',
+        'message' => 'Méthode non autorisée.',
+    ]);
+}
 
-    if ($photo_base64) {
-        // Enregistrement dans le dossier idcongo/uploads/
-        $dir = "idcongo/uploads/";
-        if (!file_exists($dir)) {
-            mkdir($dir, 0777, true);
-        }
-        
-        $image_data = base64_decode(preg_replace('#^data:image/\w+;base64,#i', '', $photo_base64));
-        $file_name = $dir . "photo_" . time() . "_" . $username . ".jpg";
-        file_put_contents($file_name, $image_data);
-        
-        $photo_url_query = ", photo_url = :photo_url";
-        $params[':photo_url'] = $file_name;
+$tailleMaxPhoto = 5 * 1024 * 1024;
+$tailleMaxRequete = 8 * 1024 * 1024;
+$corps = file_get_contents('php://input', false, null, 0, $tailleMaxRequete + 1);
+
+if ($corps === false) {
+    repondreModification(400, [
+        'status' => 'error',
+        'message' => 'Impossible de lire la demande.',
+    ]);
+}
+
+if (strlen($corps) > $tailleMaxRequete) {
+    repondreModification(413, [
+        'status' => 'error',
+        'message' => 'La demande est trop volumineuse. Choisissez une photo plus légère.',
+    ]);
+}
+
+$data = json_decode($corps, true);
+
+if (!is_array($data)) {
+    repondreModification(400, [
+        'status' => 'error',
+        'message' => 'Données JSON invalides.',
+    ]);
+}
+
+$username = is_string($data['username'] ?? null) ? trim($data['username']) : '';
+
+if ($username === '') {
+    repondreModification(400, [
+        'status' => 'error',
+        'message' => 'Identifiant manquant.',
+    ]);
+}
+
+$champsModifiables = [
+    'nom', 'postnom', 'prenom', 'sexe', 'date_naissance',
+    'lieu_naissance', 'origine', 'ville_province', 'district',
+    'commune', 'adresse', 'nom_pere', 'nom_mere', 'nn',
+    'matricule', 'telephone', 'telephone_2',
+];
+
+$modifications = [];
+
+foreach ($champsModifiables as $champ) {
+    if (!array_key_exists($champ, $data)) {
+        continue;
     }
 
-    $sql = "UPDATE proprietaires SET 
-                nom = :nom,
-                postnom = :postnom,
-                prenom = :prenom,
-                sexe = :sexe,
-                date_naissance = :date_naissance,
-                lieu_naissance = :lieu_naissance,
-                origine = :origine,
-                ville_province = :ville_province,
-                district = :district,
-                commune = :commune,
-                adresse = :adresse,
-                nom_pere = :nom_pere,
-                nom_mere = :nom_mere,
-                nn = :nn,
-                matricule = :matricule,
-                telephone = :telephone,
-                telephone_2 = :telephone_2
-                $photo_url_query
-            WHERE username = :username";
+    if (!is_string($data[$champ]) && $data[$champ] !== null) {
+        repondreModification(400, [
+            'status' => 'error',
+            'message' => "Valeur invalide pour le champ $champ.",
+        ]);
+    }
 
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute($params);
+    $modifications[$champ] = trim((string) $data[$champ]);
+}
 
-    echo json_encode([
-        'status' => 'success',
-        'message' => 'Profil mis à jour avec succès.',
-        'updated_user' => array_merge($data, [
-            'photo_url' => isset($params[':photo_url']) ? $params[':photo_url'] : ($data['photo_url'] ?? null)
-        ])
-    ]);
+$photoBase64 = $data['photo_base64'] ?? null;
 
-} catch (PDOException $e) {
-    echo json_encode([
+if ($photoBase64 !== null && $photoBase64 !== '') {
+    if (!is_string($photoBase64) || !preg_match(
+        '~\Adata:image/[^;,]+;base64,(.+)\z~is',
+        $photoBase64,
+        $correspondances
+    )) {
+        repondreModification(400, [
+            'status' => 'error',
+            'message' => 'Le format de la photo envoyée est invalide.',
+        ]);
+    }
+
+    $image = base64_decode($correspondances[1], true);
+
+    if ($image === false || $image === '') {
+        repondreModification(400, [
+            'status' => 'error',
+            'message' => 'Impossible de lire la photo envoyée.',
+        ]);
+    }
+
+    if (strlen($image) > $tailleMaxPhoto) {
+        repondreModification(413, [
+            'status' => 'error',
+            'message' => 'La photo doit faire 5 Mo maximum.',
+        ]);
+    }
+
+    $infosImage = @getimagesizefromstring($image);
+    $typeImage = $infosImage['mime'] ?? '';
+
+    if (!in_array($typeImage, ['image/jpeg', 'image/png', 'image/webp'], true)) {
+        repondreModification(400, [
+            'status' => 'error',
+            'message' => 'Choisissez une photo JPEG, PNG ou WebP.',
+        ]);
+    }
+
+    $modifications['photo_url'] = 'data:' . $typeImage . ';base64,' . base64_encode($image);
+}
+
+if (!$modifications) {
+    repondreModification(400, [
         'status' => 'error',
-        'message' => 'Erreur lors de la mise à jour : ' . $e->getMessage()
+        'message' => 'Aucune modification à enregistrer.',
     ]);
 }
-?>
+
+try {
+    require_once __DIR__ . '/config.php';
+    require_once __DIR__ . '/photo_profil.php';
+
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    $colonnesProfil = implode(', ', array_merge(
+        ['id', 'username', 'email', 'photo_url'],
+        $champsModifiables
+    ));
+
+    $lireProfil = $pdo->prepare(
+        "SELECT $colonnesProfil
+         FROM proprietaires
+         WHERE username = :username
+         LIMIT 1
+         FOR UPDATE"
+    );
+
+    $pdo->beginTransaction();
+    $lireProfil->execute(['username' => $username]);
+    $profil = $lireProfil->fetch(PDO::FETCH_ASSOC);
+    $lireProfil->closeCursor();
+
+    if (!$profil) {
+        $pdo->rollBack();
+        repondreModification(404, [
+            'status' => 'error',
+            'message' => 'Utilisateur non trouvé.',
+        ]);
+    }
+
+    $affectations = [];
+
+    foreach (array_keys($modifications) as $champ) {
+        $affectations[] = "$champ = :$champ";
+    }
+
+    $requete = $pdo->prepare(
+        'UPDATE proprietaires
+         SET ' . implode(', ', $affectations) . '
+         WHERE id = :id_proprietaire'
+    );
+    $requete->execute($modifications + ['id_proprietaire' => $profil['id']]);
+
+    $lireProfil->execute(['username' => $username]);
+    $profilEnregistre = $lireProfil->fetch(PDO::FETCH_ASSOC);
+    $lireProfil->closeCursor();
+
+    if (!$profilEnregistre) {
+        throw new RuntimeException('Profil mis à jour introuvable.');
+    }
+
+    $profilEnregistre = ajouterPhotoProfil($profilEnregistre);
+    $pdo->commit();
+
+    repondreModification(200, [
+        'status' => 'success',
+        'message' => 'Profil mis à jour avec succès.',
+        'updated_user' => $profilEnregistre,
+    ]);
+} catch (Throwable $erreur) {
+    if (isset($pdo) && $pdo instanceof PDO && $pdo->inTransaction()) {
+        $pdo->rollBack();
+    }
+
+    error_log(
+        'IDCONGO modifier_profil: ' . get_class($erreur)
+        . ' code=' . $erreur->getCode()
+    );
+
+    repondreModification(500, [
+        'status' => 'error',
+        'message' => 'Impossible d’enregistrer les modifications du profil.',
+    ]);
+}
