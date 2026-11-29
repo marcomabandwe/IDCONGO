@@ -1,113 +1,115 @@
 <?php
-// On inclut config.php (qui gère déjà CORS, l'encodage JSON et la connexion $pdo)
-require_once 'config.php';
+declare(strict_types=1);
 
-// Récupération de l'identifiant (GET, POST JSON, ou Form Data)
-$username = isset($_GET['username']) ? trim($_GET['username']) : null;
+require_once __DIR__ . '/photo_profil.php';
 
-if (!$username) {
-    $rawInput = file_get_contents("php://input");
-    $data = json_decode($rawInput, true);
-    if (isset($data['username'])) {
-        $username = trim($data['username']);
-    } elseif (isset($data['email'])) {
-        $username = trim($data['email']);
-    } elseif (isset($data['id'])) {
-        $username = trim($data['id']);
-    }
-}
+header('Content-Type: application/json; charset=UTF-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, bypass-tunnel-reminder');
+header('Cache-Control: no-store');
 
-if (empty($username)) {
-    http_response_code(400);
-    echo json_encode(["status" => "error", "message" => "Nom d'utilisateur ou ID manquant."]);
+$methode = $_SERVER['REQUEST_METHOD'] ?? '';
+
+if ($methode === 'OPTIONS') {
+    http_response_code(204);
     exit;
 }
 
-try {
-    // 1. Récupération du propriétaire (recherche par username, email ou ID)
-    $stmt = $pdo->prepare("SELECT * FROM proprietaires WHERE username = :user OR email = :email OR id = :id_alt LIMIT 1");
-    $stmt->execute([
-        ':user'   => $username,
-        ':email'  => $username,
-        ':id_alt' => $username
+if (!in_array($methode, ['GET', 'POST'], true)) {
+    header('Allow: GET, POST, OPTIONS');
+    repondreProfil(405, ['status' => 'error', 'message' => 'Méthode non autorisée.']);
+}
+
+$corps = $methode === 'POST' ? file_get_contents('php://input') : '';
+$json = is_string($corps) ? json_decode($corps, true) : null;
+$donnees = $_GET + (is_array($json) ? $json : []) + $_POST;
+
+$identifiant = '';
+
+foreach (['username', 'email', 'id'] as $champ) {
+    $valeur = $donnees[$champ] ?? null;
+
+    if (is_string($valeur) || is_int($valeur)) {
+        $identifiant = trim((string) $valeur);
+
+        if ($identifiant !== '') {
+            break;
+        }
+    }
+}
+
+if ($identifiant === '') {
+    repondreProfil(400, [
+        'status' => 'error',
+        'message' => 'Nom d’utilisateur, e-mail ou ID manquant.',
     ]);
-    
-    $user = $stmt->fetch();
+}
 
-    if ($user) {
-        // Masquer le mot de passe pour la sécurité
-        unset($user['mot_de_passe']);
-        unset($user['password']);
+try {
+    require_once __DIR__ . '/config.php';
 
-        // --- GESTION DU CHEMIN DE LA PHOTO DANS idcongo/uploads ---
-        $photoField = $user['photo_url'] ?? $user['photo'] ?? $user['avatar'] ?? null;
+    $stmt = $pdo->prepare(
+        'SELECT * FROM proprietaires WHERE username = :username LIMIT 1'
+    );
+    $stmt->execute(['username' => $identifiant]);
+    $user = $stmt->fetch(PDO::FETCH_ASSOC);
 
-        if (!empty($photoField)) {
-            // Nettoyage des slashes en début de chaîne
-            $cleanPath = ltrim($photoField, '/');
-
-            // Si ce n'est ni un Data Base64 ni une URL absolue (http/https)
-            if (!preg_match('/^data:image/', $cleanPath) && !preg_match('/^https?:\/\//i', $cleanPath)) {
-                
-                // Si le chemin commence par uploads/ sans idcongo/ devant, on ajoute idcongo/
-                if (strpos($cleanPath, 'uploads/') === 0) {
-                    $cleanPath = 'idcongo/' . $cleanPath;
-                } 
-                // Si le chemin ne contient ni idcongo/ ni uploads/, on ajoute idcongo/uploads/
-                elseif (strpos($cleanPath, 'idcongo/uploads/') !== 0) {
-                    $cleanPath = 'idcongo/uploads/' . $cleanPath;
-                }
-            }
-
-            // Uniformisation des clés
-            $user['photo_url'] = $cleanPath;
-            $user['photo']     = $cleanPath;
-        } else {
-            $user['photo_url'] = null;
-            $user['photo']     = null;
-        }
-        // -----------------------------------------------------------
-
-        // Détection automatique de l'ID du propriétaire
-        $ownerId = $user['id'] ?? $user['id_proprietaire'] ?? null;
-
-        // 2. Récupération de tous les proches liés à ce propriétaire
-        $proches = [];
-        if ($ownerId !== null) {
-            $stmtProche = $pdo->prepare("SELECT * FROM proches_identite WHERE id_proprietaire = :id ORDER BY id DESC");
-            $stmtProche->execute([':id' => $ownerId]);
-            $proches = $stmtProche->fetchAll();
-
-            // Ajustement des images des proches
-            foreach ($proches as &$proche) {
-                $prochePhoto = $proche['photo_url'] ?? $proche['photo'] ?? null;
-                if (!empty($prochePhoto)) {
-                    $pClean = ltrim($prochePhoto, '/');
-                    if (!preg_match('/^data:image/', $pClean) && !preg_match('/^https?:\/\//i', $pClean)) {
-                        if (strpos($pClean, 'uploads/') === 0) {
-                            $pClean = 'idcongo/' . $pClean;
-                        } elseif (strpos($pClean, 'idcongo/uploads/') !== 0) {
-                            $pClean = 'idcongo/uploads/' . $pClean;
-                        }
-                    }
-                    $proche['photo_url'] = $pClean;
-                    $proche['photo']     = $pClean;
-                }
-            }
-        }
-
-        echo json_encode([
-            "status"  => "success",
-            "user"    => $user,
-            "proches" => $proches
-        ]);
-    } else {
-        echo json_encode(["status" => "error", "message" => "Utilisateur non trouvé dans la BDD."]);
+    if (!$user) {
+        $stmt = $pdo->prepare(
+            'SELECT * FROM proprietaires WHERE email = :email LIMIT 1'
+        );
+        $stmt->execute(['email' => $identifiant]);
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
     }
 
-} catch (PDOException $e) {
-    http_response_code(500);
-    echo json_encode(["status" => "error", "message" => "Erreur BDD : " . $e->getMessage()]);
+    $idRecherche = filter_var($identifiant, FILTER_VALIDATE_INT, [
+        'options' => ['min_range' => 1],
+    ]);
+
+    if (!$user && $idRecherche !== false) {
+        $stmt = $pdo->prepare(
+            'SELECT * FROM proprietaires WHERE id = :id LIMIT 1'
+        );
+        $stmt->bindValue(':id', $idRecherche, PDO::PARAM_INT);
+        $stmt->execute();
+        $user = $stmt->fetch(PDO::FETCH_ASSOC);
+    }
+
+    if (!$user) {
+        repondreProfil(404, [
+            'status' => 'error',
+            'message' => 'Utilisateur non trouvé.',
+        ]);
+    }
+
+    unset($user['mot_de_passe'], $user['password']);
+    $user = ajouterPhotoProfil($user);
+
+    $stmt = $pdo->prepare(
+        'SELECT * FROM proches_identite
+         WHERE id_proprietaire = :id
+         ORDER BY id DESC'
+    );
+    $stmt->execute(['id' => $user['id']]);
+    $proches = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    foreach ($proches as $index => $proche) {
+        if (isset($proche['photo_url']) || isset($proche['photo'])) {
+            $proches[$index] = ajouterPhotoProfil($proche);
+        }
+    }
+
+    repondreProfil(200, [
+        'status' => 'success',
+        'user' => $user,
+        'proches' => $proches,
+    ]);
+} catch (Throwable $erreur) {
+    error_log('IDCONGO get_user_profile: ' . get_class($erreur) . ' code=' . $erreur->getCode());
+
+    repondreProfil(500, [
+        'status' => 'error',
+        'message' => 'Impossible de charger le profil.',
+    ]);
 }
-exit;
-?>
